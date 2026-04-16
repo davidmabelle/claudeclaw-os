@@ -187,7 +187,9 @@ async function main(): Promise<void> {
       const venvPython = path.join(PROJECT_ROOT, 'warroom', '.venv', 'bin', 'python');
       const serverScript = path.join(PROJECT_ROOT, 'warroom', 'server.py');
 
-      // Write agent roster to /tmp so the Python server can discover agents dynamically
+      // Write agent roster to STORE_DIR so the Python server can discover agents
+      // dynamically. Avoids world-readable /tmp — STORE_DIR is owner-only (0o700).
+      const warroomAgentsPath = path.join(STORE_DIR, 'warroom-agents.json');
       try {
         const ids = ['main', ...listAgentIds().filter((id) => id !== 'main')];
         const roster = ids.map((id) => {
@@ -197,7 +199,7 @@ async function main(): Promise<void> {
             return { id, name: cfg.name || id, description: cfg.description || '' };
           } catch { return { id, name: id, description: '' }; }
         });
-        fs.writeFileSync('/tmp/warroom-agents.json', JSON.stringify(roster, null, 2));
+        fs.writeFileSync(warroomAgentsPath, JSON.stringify(roster, null, 2));
       } catch (err) {
         logger.warn({ err }, 'Could not write warroom agent roster');
       }
@@ -217,7 +219,7 @@ async function main(): Promise<void> {
           }
         } else {
         // Dedicated log file for the warroom subprocess
-        const warroomLogPath = '/tmp/warroom-debug.log';
+        const warroomLogPath = path.join(STORE_DIR, 'warroom-debug.log');
         let warroomLogFd: number | null = null;
         try {
           warroomLogFd = fs.openSync(warroomLogPath, 'a');
@@ -267,9 +269,9 @@ async function main(): Promise<void> {
             } else {
               respawnAttempts += 1;
               if (respawnAttempts > MAX_CRASH_RESPAWNS) {
-                logger.error(`War Room crashed ${MAX_CRASH_RESPAWNS} times. Giving up. Check /tmp/warroom-debug.log for errors.`);
+                logger.error(`War Room crashed ${MAX_CRASH_RESPAWNS} times. Giving up. Check ${warroomLogPath} for errors.`);
                 if (ALLOWED_CHAT_ID) {
-                  bot.api.sendMessage(ALLOWED_CHAT_ID, `War Room crashed ${MAX_CRASH_RESPAWNS} times and has been disabled.\n\nCheck /tmp/warroom-debug.log, fix the issue, and restart the bot.`).catch(() => {});
+                  bot.api.sendMessage(ALLOWED_CHAT_ID, `War Room crashed ${MAX_CRASH_RESPAWNS} times and has been disabled.\n\nCheck ${warroomLogPath}, fix the issue, and restart the bot.`).catch(() => {});
                 }
                 return;
               }

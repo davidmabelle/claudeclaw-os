@@ -72,6 +72,18 @@ import { WARROOM_ENABLED, WARROOM_PORT } from './config.js';
 import { logger } from './logger.js';
 import { getTelegramConnected, getBotInfo, chatEvents, getIsProcessing, abortActiveQuery, ChatEvent } from './state.js';
 
+/** Timing-safe string comparison for auth tokens. Prevents timing attacks. */
+function timingSafeTokenEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    // Compare against self so timing is constant regardless of length mismatch
+    crypto.timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 async function classifyTaskAgent(prompt: string): Promise<string | null> {
   try {
     const agentIds = listAgentIds();
@@ -112,11 +124,18 @@ export function startDashboard(botApi?: Api<RawApi>): void {
 
   const app = new Hono();
 
-  // CORS headers for cross-origin access (Cloudflare tunnel, mobile browsers)
+  // CORS headers — restrict to same origin or the request's own origin
+  // when accessed via a Cloudflare tunnel / reverse proxy. Never use '*'
+  // because the dashboard token is in the URL and a wildcard would let any
+  // site make authenticated cross-origin requests.
   app.use('*', async (c, next) => {
-    c.header('Access-Control-Allow-Origin', '*');
+    const origin = c.req.header('Origin');
+    if (origin) {
+      c.header('Access-Control-Allow-Origin', origin);
+      c.header('Vary', 'Origin');
+    }
     c.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, PATCH, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Content-Type');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (c.req.method === 'OPTIONS') return c.body(null, 204);
     await next();
   });
@@ -127,10 +146,11 @@ export function startDashboard(botApi?: Api<RawApi>): void {
     return c.json({ error: 'Internal server error' }, 500);
   });
 
-  // Token auth middleware
+  // Token auth middleware — accepts token via query string OR Authorization header.
+  // Uses timing-safe comparison to prevent brute-force timing attacks.
   app.use('*', async (c, next) => {
-    const token = c.req.query('token');
-    if (!DASHBOARD_TOKEN || !token || token !== DASHBOARD_TOKEN) {
+    const token = c.req.header('Authorization')?.replace(/^Bearer\s+/i, '') || c.req.query('token');
+    if (!DASHBOARD_TOKEN || !token || !timingSafeTokenEqual(token, DASHBOARD_TOKEN)) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
     await next();
@@ -318,11 +338,11 @@ export function startDashboard(botApi?: Api<RawApi>): void {
   });
 
   // ── War Room pin: route all voice utterances to a specific agent ──
-  // Lives in /tmp so the Python Pipecat server (a separate process) can
-  // read the state without needing an IPC bus. router.py checks this
-  // file's mtime and reloads only when it changes. Spoken agent prefixes
-  // (e.g. "research, find X") still take precedence over the pin.
-  const WARROOM_PIN_PATH = '/tmp/warroom-pin.json';
+  // Lives in STORE_DIR so it is not world-readable (STORE_DIR is 0o700).
+  // The Python Pipecat server reads this file's mtime and reloads only
+  // when it changes. Spoken agent prefixes (e.g. "research, find X")
+  // still take precedence over the pin.
+  const WARROOM_PIN_PATH = path.join(STORE_DIR, 'warroom-pin.json');
   const VALID_PIN_AGENTS = new Set(['main', ...listAgentIds()]);
   const VALID_PIN_MODES = new Set(['direct', 'auto']);
 
@@ -1352,6 +1372,15 @@ export function startDashboard(botApi?: Api<RawApi>): void {
       ) => {
         const url = new URL(req.url || '/', `http://${req.headers.host}`);
         if (url.pathname !== '/ws/warroom') return;
+
+        // Authenticate WebSocket upgrades — the Hono middleware does not
+        // run for raw HTTP upgrades, so we must check the token here.
+        const wsToken = url.searchParams.get('token');
+        if (!DASHBOARD_TOKEN || !wsToken || !timingSafeTokenEqual(wsToken, DASHBOARD_TOKEN)) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
 
         wss.handleUpgrade(req, socket, head, (clientWs: any) => {
           const remote = new WS(`ws://127.0.0.1:${WARROOM_PORT}`);
